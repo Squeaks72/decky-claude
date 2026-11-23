@@ -1,0 +1,12 @@
+{
+  "name": "decky-claude",
+  "version": "0.2.0",
+  "description": "Run Claude Code (Remote Control or on-screen) from Steam Deck Game Mode",
+  "type": "module",
+  "license": "MIT",
+  "author": "mooseses",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mooseses/decky-claude"
+  }
+}
