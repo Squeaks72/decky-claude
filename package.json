@@ -1,6 +1,6 @@
 {
   "name": "decky-claude",
-  "version": "0.2.0",
+  "version": "0.2.0.1",
   "description": "Run Claude Code (Remote Control or on-screen) from Steam Deck Game Mode",
   "type": "module",
   "license": "MIT",
