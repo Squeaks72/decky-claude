@@ -80,6 +80,8 @@ WAITING_RE = re.compile(
     r"|(?:\(y/n\)|\[y/N\]|\[Y/n\])\s*\Z)"
 )
 TRUST_YN_RE = re.compile(r"Trust .+\? \[y/N\]\s*\Z")
+# Status line of `claude remote-control`, e.g. "·✔︎· Connected · Projects"
+LINK_RE = re.compile(r"^\W*(Connected|Connecting|Reconnecting)\b")
 
 
 def _user():
@@ -573,13 +575,34 @@ class Plugin:
             return "subscription", "Remote Control needs a Claude subscription on this account."
         return None, None
 
+    @staticmethod
+    def _phase(mode, lines, url, uptime):
+        """How far a running Claude is: connecting, slow, retrying or ready."""
+        if mode == "server":
+            for l in reversed(lines):  # the newest line counts
+                if l.startswith("[claude-remote]") and ("trying again" in l or "restarting in" in l):
+                    return "retrying"
+                m = LINK_RE.match(l)
+                if m:
+                    if m.group(1) == "Connected":
+                        return "ready"
+                    return "connecting" if uptime < 30 else "slow"
+        elif mode == "session":
+            return "ready" if any(l.strip() for l in lines) else "connecting"
+        if url:
+            return "ready"
+        if uptime < 30:
+            return "connecting"
+        # a single session doesn't always show its link
+        return "slow" if mode == "server" else "ready"
+
     async def get_status(self, screen_lines=40):
         launch = self._read_json(self._launch_path()) or {}
         base = {
             "running": False, "exists": False, "dead": False, "exit_status": None,
             "mode": launch.get("mode"), "cwd": launch.get("cwd"), "resume_id": launch.get("resume_id"),
             "uptime": 0, "url": "", "screen": [], "waiting": False,
-            "error_kind": None, "error": None,
+            "error_kind": None, "error": None, "phase": "stopped",
         }
         rc, out = await self._tmux(
             "display", "-p", "-t", SESSION,
@@ -612,6 +635,8 @@ class Plugin:
             "error_kind": kind,
             "error": msg,
         })
+        if not dead:
+            base["phase"] = self._phase(base["mode"], lines, base["url"], base["uptime"])
         if dead and not msg:
             meaningful = [l.strip() for l in lines if l.strip() and not l.startswith("Pane is dead")
                           and not l.startswith("[claude-remote]")]
