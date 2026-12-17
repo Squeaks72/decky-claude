@@ -140,44 +140,51 @@ async function restoreAwake() {
 // Shared store + background loop (keeps running with the panel closed so the
 // idle timers come back if Claude exits, and so "needs input" toasts work).
 // ===========================================================================
-const store = { status: null, config: null, meta: null, listeners: new Set() };
+// status: the session the panel shows; sessions: all of them
+const store = { status: null, sessions: [], memory: null, config: null, meta: null, listeners: new Set() };
 const emit = () => store.listeners.forEach((fn) => fn());
 window.__claudeRemoteRerender = () => emit();
 let seq = 0, shown = 0, awakeBusy = false;
-let lastPhase = null, lastWaiting = false; // lastPhase null: nothing seen yet, so nothing is news
-let deadCount = 0, wasReady = false;
+let seen = null; // per session: what was last announced. null: nothing seen yet, so nothing is news
 // What the Start/Stop button is doing: null, "start" or "stop". Kept outside the
 // panel, so it's still right when Quick Access is closed and opened again.
-let op = null;
+let op = null, opSlot = null;
 let startError = "";
 
-const rcName = () => (store.config && store.config.name) || "Claude";
+const anyRunning = () => store.sessions.some((x) => x.running);
+const LOW_MEMORY_MB = 1200; // a Claude session takes a few hundred MB, and a game may need the rest
 
-function announce(st) {
-  if (!st.running) wasReady = false;
-  if (st.phase === "ready" && !wasReady) { // once per start, not on every reconnect
-    wasReady = true;
-    if (lastPhase !== null) toast(st.mode === "session" ? "Claude is running" : `Claude is connected. Pick “${rcName()}” in the Claude app.`);
+function announce(sessions) {
+  const first = seen === null, now = {};
+  for (const st of sessions) {
+    // started_at tells a new session from an older one in the same slot
+    const key = `${st.slot}/${st.started_at}`;
+    const old = (seen && seen[key]) || { ready: false, dead: 0, waiting: false };
+    const me = now[key] = { ready: st.running && (old.ready || st.phase === "ready"), waiting: !!st.waiting,
+      // Twice in a row: while stopping on purpose, Claude also shows as exited for a moment.
+      dead: st.dead ? (first ? 2 : old.dead + 1) : 0 };
+    if (first) continue;
+    if (me.ready && !old.ready) // once per start, not on every reconnect
+      toast(st.mode === "session" ? `“${st.title}” is running` : `Claude is connected. Pick “${st.title}” in the Claude app.`);
+    if (me.dead === 2 && old.dead === 1 && !(op === "stop" && opSlot === st.slot) && st.error_kind !== "untrusted")
+      toast(sessions.length > 1 ? `“${st.title}”: ${st.error || "Claude stopped"}` : st.error || "Claude stopped");
+    if (store.config.notify && me.waiting && !old.waiting) toast(`“${st.title}” is waiting for your input`);
   }
-  // Twice in a row: while stopping on purpose, Claude also shows as exited for a moment.
-  deadCount = st.dead ? deadCount + 1 : 0;
-  if (lastPhase === null && st.dead) deadCount = 2; // old news
-  if (deadCount === 2 && lastPhase !== null && op !== "stop" && st.error_kind !== "untrusted") toast(st.error || "Claude stopped");
-  lastPhase = st.phase;
-  if (store.config.notify && st.waiting && !lastWaiting) toast("Claude is waiting for your input");
-  lastWaiting = !!st.waiting;
+  seen = now;
 }
 
 async function refresh() {
   const n = ++seq;
-  const [status, cfg] = await Promise.all([call("get_status"), call("get_config")]);
+  const [all, cfg] = await Promise.all([call("get_sessions"), call("get_config")]);
   if (n < shown) return; // a newer answer is already on screen
   shown = n;
-  store.status = status;
+  store.sessions = all.sessions;
+  store.status = all.sessions.find((x) => x.slot === all.view) || all.stopped;
+  store.memory = all.memory_mb;
   store.config = cfg.config;
   store.meta = cfg;
-  if (status.running) startError = "";
-  announce(status);
+  if (store.status.running) startError = "";
+  announce(all.sessions);
   emit();
 }
 
@@ -187,7 +194,7 @@ async function tick() {
     if (awakeBusy) return;
     awakeBusy = true;
     try {
-      const want = !!(store.status.running && store.config.keep_awake);
+      const want = !!(anyRunning() && store.config.keep_awake);
       // On a plugin reload the old copy puts the timers back and clears the saved
       // values, maybe after this copy has looked: apply again then.
       if (want && (awakeApplied !== true || !(await call("get_awake_state")))) await applyAwake();
@@ -198,16 +205,18 @@ async function tick() {
   }
 }
 
-// The Start/Stop button. Presses while it's busy are ignored, so a double press
-// on Start can't stop Claude again.
-async function toggleClaude() {
+// The Start/Stop button: "start" opens Claude as set up below, "stop" ends the session
+// that is shown. Presses while it's busy are ignored, so a double press on Start
+// can't stop Claude again.
+async function toggleClaude(what) {
   if (op || !store.status) return;
-  const starting = !store.status.running;
-  op = starting ? "start" : "stop";
+  const starting = what === "start", target = store.status;
+  op = what;
+  opSlot = starting ? null : target.slot;
   startError = "";
   emit();
   try {
-    const res = await call(starting ? "start" : "stop");
+    const res = await (starting ? call("start") : call("stop", target.slot));
     if (!res || res.ok === false) {
       const why = (res && res.message) || "Something went wrong.";
       if (starting) startError = why;
@@ -224,12 +233,12 @@ async function toggleClaude() {
       }
     } else {
       await refresh().catch(() => {});
-      toast("Claude stopped");
+      if (target.running) toast(store.sessions.length ? `Stopped “${target.title}”` : "Claude stopped");
     }
   } catch (e) {
     toast(`Something went wrong: ${e}`);
   } finally {
-    op = null;
+    op = opSlot = null;
     emit();
     tick();
   }
@@ -251,6 +260,7 @@ function useStore() {
 async function openTerminal() {
   const meta = store.meta, cfg = store.config;
   if (!meta) return;
+  if (store.status && store.status.exists) await call("set_view", store.status.slot);
   const exe = "/usr/bin/konsole";
   const script = `${meta.plugin_dir}/bin/claude-terminal.sh`;
   const opts = `--fullscreen --hide-menubar --hide-tabbar -e /bin/bash "${script}"`;
@@ -382,7 +392,16 @@ function runningCard(st, cfg) {
   return { color: "#7bd88f",
     title: h("span", null, h("span", { style: { color: "#7bd88f" } }, "● "), (st.mode === "session" ? "Running" : "Connected") + up),
     text: st.mode === "session" ? "Claude is running on this Deck. Tap “Show on screen” to use it."
-      : `Open the Claude app or claude.ai/code on your phone or computer and pick “${cfg.name || "Steam Deck"}”.` };
+      : `Open the Claude app or claude.ai/code on your phone or computer and pick “${st.title}”.` };
+}
+
+// One line for the list of sessions: [colour, text]
+function sessionState(st) {
+  const where = tilde(st.cwd);
+  if (st.dead) return ["#ff8a73", "Stopped"];
+  if (st.error_kind === "trust_prompt" || st.waiting) return ["#ffd479", "Waiting for you"];
+  if (st.phase !== "ready") return ["#ffd479", st.phase === "retrying" ? "Trying again…" : "Connecting…"];
+  return ["#7bd88f", [st.mode === "server" ? "Remote Control server" : "Running", fmtUptime(st.uptime), where].filter(Boolean).join(" · ")];
 }
 
 // ===========================================================================
@@ -582,7 +601,7 @@ function ChatMenu({ closeModal, chat, running, onContinue, onRename, onDelete })
     h("div", { style: { fontSize: "20px", fontWeight: "bold", marginBottom: "6px" } }, chat.title),
     h("div", { style: { fontSize: "13px", color: "#b8bcbf", whiteSpace: "pre-wrap", marginBottom: "12px" } },
       `${chat.first ? "“" + chat.first + "”\n\n" : ""}In ${tilde(chat.cwd)} · last used ${ago(chat.updated)}` +
-      (running ? "\n\nContinuing stops what Claude is running now." : "")),
+      (running ? "\n\nIt opens next to the sessions that already run." : "")),
     btn("Continue this chat", onContinue),
     btn("Rename", onRename),
     btn("Delete", onDelete, true),
@@ -621,7 +640,7 @@ function Content() {
   useEffect(() => { if (pvAdv) setAdvanced(true); }, [pvAdv]);
   const doReset = useCallback(async (deleteData) => {
     try {
-      await call("stop"); // first: while Claude runs, the next tick would switch the timers off again
+      for (const x of store.sessions) await call("stop", x.slot); // first: while Claude runs, the next tick would switch the timers off again
       if (awakeApplied) await restoreAwake().catch(() => {});
       const appid = store.config && store.config.terminal_appid;
       if (appid) { try { SteamClient.Apps.RemoveShortcut(appid); } catch (e) {} }
@@ -660,33 +679,52 @@ function Content() {
     finally { setBusy(false); setTimeout(tick, 500); setTimeout(tick, 2000); }
   }, []);
 
-  const resume = useCallback(async (chat, fork) => {
-    if (store.status && store.status.running) await call("stop");
+  // Nothing limits the number of sessions but memory: say so before it runs out.
+  const ifRoom = useCallback((go) => {
+    const n = store.sessions.filter((x) => x.running).length;
+    if (!n || !store.memory || store.memory >= LOW_MEMORY_MB) return go();
+    showModal(h(ConfirmModal, {
+      strTitle: "Memory is running low",
+      strDescription: `${n === 1 ? "1 Claude session is" : `${n} Claude sessions are`} running and only ${store.memory} MB of memory is free. Another one can slow down your game or make something close. You can stop a session first.`,
+      strOKButtonText: "Open anyway", strCancelButtonText: "Cancel", onOK: go,
+    }));
+  }, []);
+
+  const resume = useCallback((chat, fork) => ifRoom(async () => {
     const res = await act("resume_chat", chat.id, fork);
-    if (res && res.ok) toast("Continuing your chat");
-  }, [act]);
+    if (res && res.ok) { toast("Continuing your chat"); setTimeout(loadChats, 2500); }
+  }), [act, ifRoom, loadChats]);
 
   const openChat = useCallback((chat) => {
     showModal(h(ChatMenu, {
-      chat, running: !!(store.status && store.status.running),
+      chat, running: anyRunning(),
       onContinue: () => resume(chat, false),
       onRename: () => showModal(h(RenameModal, { chat, onSaved: () => loadChats() })),
       onDelete: () => confirmDelete(chat),
     }));
   }, [resume, loadChats]);
 
-  const newChat = useCallback(async () => {
-    const go = async () => {
-      const r = await act("new_chat");
-      if (r && r.ok) { toast(r.message); setTimeout(loadChats, 2500); }
-    };
-    if (store.status && store.status.running) {
-      showModal(h(ConfirmModal, {
-        strTitle: "Start a new chat?", strDescription: "This stops what Claude is running now and starts a fresh chat with its own name.",
-        strOKButtonText: "New chat", strCancelButtonText: "Cancel", onOK: go,
-      }));
-    } else go();
-  }, [act, loadChats]);
+  const newChat = useCallback(() => ifRoom(async () => {
+    const r = await act("new_chat");
+    if (r && r.ok) { toast(r.message); setTimeout(loadChats, 2500); }
+  }), [act, ifRoom, loadChats]);
+
+  const view = useCallback(async (slot) => {
+    await call("set_view", slot).catch((e) => toast(`Something went wrong: ${e}`));
+    tick();
+  }, []);
+
+  // The server takes every session started from the app down with it.
+  const stopShown = useCallback(() => {
+    const st = store.status;
+    if (op || !st) return;
+    if (!st.running || st.mode !== "server") { toggleClaude("stop").then(loadChats); return; }
+    showModal(h(ConfirmModal, {
+      strTitle: "Stop the Remote Control server?",
+      strDescription: "This also ends every session you started from the Claude app on this device. The chats are kept, and you can continue them under Recent chats.",
+      strOKButtonText: "Stop", strCancelButtonText: "Cancel", onOK: () => toggleClaude("stop").then(loadChats),
+    }));
+  }, [loadChats]);
 
   const confirmDelete = useCallback((chat) => {
     showModal(h(ConfirmModal, {
@@ -711,15 +749,26 @@ function Content() {
   const rc = cfg.remote_control;
 
   // ------------------------------------------------------------ main card
-  const main = [];
+  const main = [], many = s.sessions.length > 1, others = s.sessions.some((x) => x.running && x.slot !== st.slot);
+  if (many) {
+    main.push(h(PanelSectionRow, { key: "count" }, small(`Running now: ${s.sessions.filter((x) => x.running).length}. Pick a session to see or stop it.`)));
+    for (const x of s.sessions) {
+      const [color, text] = sessionState(x), shown = x.slot === st.slot;
+      main.push(h(PanelSectionRow, { key: "s" + x.slot }, h(ButtonItem, {
+        label: h("span", null, h("span", { style: { color } }, "● "), x.title), description: text,
+        disabled: !!op, onClick: () => { if (!shown) view(x.slot); },
+      }, shown ? "Shown" : "Show")));
+    }
+    main.push(subhead("shown", st.title));
+  }
   if (st.error_kind === "trust_prompt") {
     main.push(h(PanelSectionRow, { key: "trust" }, h(Card, { color: "#ffd479", title: "Do you trust this folder?" },
       `Claude wants to work in ${tilde(st.cwd)}. It will be able to read, change and run files there. Only say yes for your own projects.`)));
-    main.push(h(PanelSectionRow, { key: "ty" }, h(ButtonItem, { layout: "below", disabled: busy, onClick: () => act("answer_trust", true) }, "Yes, I trust it")));
-    main.push(h(PanelSectionRow, { key: "tn" }, h(ButtonItem, { layout: "below", disabled: busy, onClick: () => act("answer_trust", false) }, "No")));
+    main.push(h(PanelSectionRow, { key: "ty" }, h(ButtonItem, { layout: "below", disabled: busy, onClick: () => act("answer_trust", true, st.slot) }, "Yes, I trust it")));
+    main.push(h(PanelSectionRow, { key: "tn" }, h(ButtonItem, { layout: "below", disabled: busy, onClick: () => act("answer_trust", false, st.slot) }, "No")));
   } else if (op === "stop") {
-    main.push(h(PanelSectionRow, { key: "state" }, h(Card, { color: "#8a9199", title: busyTitle("Stopping…") }, "Closing Claude. Your chats are kept.")));
-  } else if (op === "start" && !st.running) {
+    main.push(h(PanelSectionRow, { key: "state" }, h(Card, { color: "#8a9199", title: busyTitle("Stopping…") }, "Closing Claude. The chat is kept.")));
+  } else if (op === "start") {
     main.push(h(PanelSectionRow, { key: "state" }, h(Card, { color: "#ffd479", title: busyTitle("Starting…") }, `Opening Claude in ${cfg.cwd}.`)));
   } else if (st.running) {
     const c = runningCard(st, cfg);
@@ -736,16 +785,24 @@ function Content() {
          : "Press Start to use Claude on this screen.")));
   }
   if (st.error_kind !== "trust_prompt") {
+    const stop = st.running || others; // a session that has ended can be cleared away while others run
     main.push(h(PanelSectionRow, { key: "go" }, h(ButtonItem, {
-      layout: "below", disabled: busy, onClick: toggleClaude,
+      layout: "below", disabled: busy, onClick: () => (stop ? stopShown() : toggleClaude("start")),
     }, op ? withMark(spinner("16px"), op === "start" ? "Starting…" : "Stopping…")
-      : st.running ? withMark(mark("stop", "#ff8a73"), "Stop Claude")
+      : st.running ? withMark(mark("stop", "#ff8a73"), many ? "Stop this session" : "Stop Claude")
+      : stop ? "Clear this session"
       : withMark(mark("play", "#7bd88f"), "Start Claude"))));
   }
   if (st.exists && (!rc || st.running)) {
     main.push(h(PanelSectionRow, { key: "term" }, h(ButtonItem, {
       layout: "below", onClick: () => openTerminal().catch((e) => toast(`Couldn't open: ${e}`)),
     }, "Show on screen")));
+  }
+  if (!op && rc && cfg.rc_server && anyRunning() && !s.sessions.some((x) => x.running && x.mode === "server")) {
+    main.push(h(PanelSectionRow, { key: "srv" }, h(ButtonItem, {
+      layout: "below", disabled: busy, description: "Lets you start more sessions from the Claude app. What runs now keeps running.",
+      onClick: () => ifRoom(() => toggleClaude("start")),
+    }, "Start Remote Control server")));
   }
   out.push(h(PanelSection, { key: "main" }, main));
 
@@ -773,7 +830,7 @@ function Content() {
   const chatRows = [h(PanelSectionRow, { key: "new" }, h(ButtonItem, { layout: "below", disabled: busy, onClick: newChat }, "+ New chat"))];
   if (chats && chats.chats.length) {
     for (const c of chats.chats) {
-      const inUse = (chats.active_ids || []).includes(c.id) || (st.running && chats.active_id === c.id);
+      const inUse = (chats.active_ids || []).includes(c.id);
       chatRows.push(h(PanelSectionRow, { key: c.id }, h(ButtonItem, {
         label: c.title,
         description: inUse ? "In use now" : `${ago(c.updated)} · ${tilde(c.cwd) || "?"}`,
@@ -793,7 +850,7 @@ function Content() {
       description: [acct.loggedIn && acct.email, info && info.found && `Claude Code ${(info.version || "").replace(/\s*\(Claude Code\)/, "")}`].filter(Boolean).join("\n") || null,
       onClick: () => showModal(h(ConfirmModal, {
         strTitle: "Sign out?",
-        strDescription: "This stops Claude and signs this Deck out of your Claude account. You'll go back to the setup screen to sign in again.",
+        strDescription: "This stops every Claude session of this plugin and signs this Deck out of your Claude account. You'll go back to the setup screen to sign in again.",
         strOKButtonText: "Sign out", strCancelButtonText: "Cancel",
         onOK: async () => {
           const r = await call("logout");
@@ -814,7 +871,7 @@ function Content() {
         adv.push(
           h(PanelSectionRow, { key: "scr" }, h(Screen, { lines: st.screen.slice(-28) })),
           h(PanelSectionRow, { key: "keys" }, h(KeyRow, {
-            onKey: (k) => call("send_key", k).then(() => setTimeout(tick, 250)),
+            onKey: (k) => call("send_key", k, st.slot).then(() => setTimeout(tick, 250)),
             keys: [["Enter", "Enter"], ["Esc", "Escape"], ["↑", "Up"], ["↓", "Down"],
               ["Tab", "Tab"], ["⇧Tab", "BTab"], ["y", "y"], ["n", "n"],
               ["1", "1"], ["2", "2"], ["3", "3"], ["Ctrl-C", "C-c"]],
@@ -824,7 +881,7 @@ function Content() {
           h(PanelSectionRow, { key: "msg" }, h(TextField, { label: "Type to Claude", value: msg, onChange: (e) => setMsg(e.target.value) })),
           h(PanelSectionRow, { key: "send" }, h(ButtonItem, {
             layout: "below", disabled: !msg.trim(),
-            onClick: async () => { await call("send_text", msg.trim(), true); setMsg(""); setTimeout(tick, 400); },
+            onClick: async () => { await call("send_text", msg.trim(), true, st.slot); setMsg(""); setTimeout(tick, 400); },
           }, "Send")),
         );
       }
@@ -893,8 +950,8 @@ function Content() {
 }
 
 function Icon() {
-  const { status } = useStore();
-  const dot = status && status.running ? (status.phase === "ready" ? "#7bd88f" : "#ffd479") : null;
+  const running = useStore().sessions.filter((x) => x.running);
+  const dot = running.length ? (running.every((x) => x.phase === "ready") ? "#7bd88f" : "#ffd479") : null;
   return h("svg", { viewBox: "0 0 24 24", width: "1em", height: "1em", fill: "currentColor" },
     dot && h("circle", { cx: 19, cy: 5, r: 4, fill: dot }),
     h("path", { d: "M12 2l1.9 6.1L20 10l-6.1 1.9L12 18l-1.9-6.1L4 10l6.1-1.9z" }),

@@ -2,8 +2,8 @@
 
 Runs Claude Code inside a private tmux server so that, from Game Mode, you can:
   * run `claude remote-control` (server mode: start sessions from claude.ai/code
-    or the Claude app), or a single interactive session with or without
-    Remote Control,
+    or the Claude app), and any number of interactive sessions next to it, with
+    or without Remote Control,
   * see the live terminal screen and send keys / messages from the Quick
     Access menu,
   * open the same session full-screen through a "Claude Terminal" shortcut,
@@ -31,7 +31,9 @@ import time
 
 import decky  # type: ignore
 
+# Every Claude the plugin starts gets its own tmux session ("slot"): claude, claude-2, claude-3…
 SESSION = "claude"
+SLOT_RE = re.compile(r"claude(-\d+)?")
 
 PERMISSION_MODES = ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]
 SPAWN_MODES = ["same-dir", "worktree", "session"]
@@ -99,6 +101,9 @@ NOT_SESSIONS = {"auth", "install", "update", "upgrade", "doctor", "mcp", "plugin
 
 class Plugin:
     _chat_cache = {}
+    _view = None          # the slot the panel and the full-screen terminal show
+    _start_lock = None
+    _name_lock = None
 
     # ------------------------------------------------------------------ paths
 
@@ -115,8 +120,11 @@ class Plugin:
     def _awake_path(self):
         return os.path.join(self._dirs()[0], "awake_state.json")
 
-    def _launch_path(self):
-        return os.path.join(self._dirs()[1], "launch.json")
+    def _launch_path(self, slot=SESSION):
+        return os.path.join(self._dirs()[1], "launch.json" if slot == SESSION else f"launch-{slot}.json")
+
+    def _launch(self, slot):
+        return self._read_json(self._launch_path(slot)) or {}
 
     def _home(self):
         return getattr(decky, "DECKY_USER_HOME", None) or _user().pw_dir
@@ -209,8 +217,7 @@ class Plugin:
             self._lid_task = asyncio.create_task(self._watch_lid())
         cfg = self._load_config()
         if self._first_load_since_boot() and cfg.get("autostart"):
-            st = await self.get_status()
-            if not st["running"]:
+            if not any(st["running"] for st in await self._statuses(0)):
                 await asyncio.sleep(10)  # let the network come up on boot
                 res = await self.start()
                 decky.logger.info(f"autostart: {res}")
@@ -344,17 +351,38 @@ class Plugin:
 
     # -------------------------------------------------------------- start/stop
 
-    async def _session_exists(self):
-        rc, _ = await self._tmux("has-session", "-t", SESSION)
+    @staticmethod
+    def _target(slot):
+        """Exact tmux target: a plain "claude" would also match "claude-2" once "claude" is gone."""
+        if not SLOT_RE.fullmatch(slot or ""):
+            raise ValueError(f"no such session: {slot!r}")
+        return f"={slot}:"
+
+    async def _slots(self):
+        """The slots that exist now, oldest number first."""
+        rc, out = await self._tmux("list-sessions", "-F", "#{session_name}")
+        names = [n for n in out.split("\n") if SLOT_RE.fullmatch(n)] if rc == 0 else []
+        return sorted(names, key=lambda n: int(n.partition("-")[2] or 1))
+
+    async def _statuses(self, screen_lines=40):
+        return list(await asyncio.gather(*(self.get_status(screen_lines, n) for n in await self._slots())))
+
+    async def _session_exists(self, slot=SESSION):
+        rc, _ = await self._tmux("has-session", "-t", self._target(slot))
         return rc == 0
 
-    async def start(self, resume_id=None, fork=False, cwd_override=None, rc_override=None, new_name=None):
+    async def start(self, resume_id=None, fork=False, cwd_override=None, rc_override=None, new_name=None, title=None):
+        """Start a Claude next to the ones that already run."""
+        if self._start_lock is None:
+            self._start_lock = asyncio.Lock()
+        async with self._start_lock:  # two starts at once must not pick the same slot
+            return await self._start(resume_id, fork, cwd_override, rc_override, new_name, title)
+
+    async def _start(self, resume_id, fork, cwd_override, rc_override, new_name, title):
         cfg = self._load_config()
         if rc_override is not None:
             cfg["remote_control"] = bool(rc_override)
-        st = await self.get_status()
-        if st["running"]:
-            return {"ok": False, "message": "Claude is already running. Stop it first."}
+        sessions = await self._statuses(0)
 
         claude = self._find_claude(cfg)
         if not claude:
@@ -376,14 +404,19 @@ class Plugin:
             mode, argv, env_extra = self._build(cfg, claude, resume_id, fork, new_name)
         except ValueError as e:
             return {"ok": False, "message": f"Bad option: {e}"}
+        if mode == "server" and any(st["running"] and st["mode"] == "server" for st in sessions):
+            return {"ok": False, "message": "The Remote Control server is already running."}
 
         if mode == "server" and cfg["auto_restart"]:
             # via bash: ZIP installs don't keep the executable bit
             argv = ["/bin/bash", os.path.join(self._plugin_dir(), "bin", "claude-loop.sh"), "5", "--"] + argv
 
+        running = {st["slot"] for st in sessions if st["running"]}
+        slot = next(n for n in (f"{SESSION}-{i}" if i > 1 else SESSION for i in range(1, len(running) + 2))
+                    if n not in running)
         # Clear a finished (dead) session left on screen from last time.
-        if await self._session_exists():
-            await self._tmux("kill-session", "-t", SESSION)
+        if any(st["slot"] == slot for st in sessions):
+            await self._tmux("kill-session", "-t", self._target(slot))
 
         conf = os.path.join(self._plugin_dir(), "tmux.conf")
         env_args = []
@@ -391,37 +424,69 @@ class Plugin:
             env_args += ["-e", f"{k}={v}"]
         tmux_cmd = [
             "tmux", "-S", self._sock(), "-f", conf,
-            "new-session", "-d", "-s", SESSION, "-x", "100", "-y", "40", "-c", cwd,
+            "new-session", "-d", "-s", slot, "-x", "100", "-y", "40", "-c", cwd,
             *env_args, "--", *argv,
         ]
         # A user scope keeps the tmux server (and Claude) outside Decky's cgroup.
         run = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
-               f"--unit=decky-claude-{int(time.time())}", "--"] + tmux_cmd
+               f"--unit=decky-{slot}-{int(time.time())}", "--"] + tmux_cmd
         rc, out = await self._run(*run, cwd=cwd)
         if rc != 0:
             decky.logger.error(f"start failed ({rc}): {out}")
             return {"ok": False, "message": f"Couldn't start: {out or rc}"}
 
-        self._write_json(self._launch_path(), {
-            "mode": mode, "cwd": cwd, "argv": argv, "resume_id": resume_id, "new_name": new_name,
+        title = title or new_name or cfg["name"].strip() or "Claude"
+        self._write_json(self._launch_path(slot), {
+            "mode": mode, "title": title, "cwd": cwd, "argv": argv, "resume_id": resume_id, "new_name": new_name,
             "fork": bool(fork), "started_at": int(time.time()),
         })
-        decky.logger.info(f"started ({mode}) in {cwd}: {shlex.join(argv)}")
-        return {"ok": True, "message": home_note or "Starting…", "mode": mode, "note": bool(home_note)}
+        decky.logger.info(f"started {slot} ({mode}) in {cwd}: {shlex.join(argv)}")
+        await self._tmux("set-option", "-t", self._target(slot), "@title", title)
+        await self.set_view(slot)
+        return {"ok": True, "message": home_note or "Starting…", "mode": mode, "note": bool(home_note), "slot": slot}
 
-    async def stop(self):
-        if not await self._session_exists():
+    async def set_view(self, slot):
+        """Choose which session the panel and the full-screen terminal show."""
+        target = self._target(slot)
+        self._view = slot
+        await self._tmux("set-option", "-g", "@view", slot)
+        rc, out = await self._tmux("list-clients", "-F", "#{client_name}")
+        for client in out.split("\n") if rc == 0 else []:  # a terminal that is already open
+            if client:
+                await self._tmux("switch-client", "-c", client, "-t", target)
+        return {"ok": True}
+
+    async def get_sessions(self, screen_lines=40):
+        """Every session of the plugin, which one is shown, and how much memory is left for more."""
+        sessions = await self._statuses(screen_lines)
+        slots = [st["slot"] for st in sessions]
+        if self._view not in slots:
+            self._view = next((st["slot"] for st in sessions if st["running"]), slots[0] if slots else None)
+        return {"sessions": sessions, "view": self._view, "memory_mb": self._memory_mb(),
+                "stopped": self._stopped(SESSION)}
+
+    @staticmethod
+    def _memory_mb(path="/proc/meminfo"):
+        try:
+            with open(path) as f:
+                return next(int(l.split()[1]) // 1024 for l in f if l.startswith("MemAvailable:"))
+        except (OSError, ValueError, StopIteration):
+            return None
+
+    async def stop(self, slot=SESSION):
+        if not await self._session_exists(slot):
             return {"ok": True, "message": "Not running"}
+        target = self._target(slot)
         # Ctrl-C twice lets Claude shut down cleanly; then make sure.
-        await self._tmux("send-keys", "-t", SESSION, "C-c")
+        await self._tmux("send-keys", "-t", target, "C-c")
         await asyncio.sleep(0.4)
-        await self._tmux("send-keys", "-t", SESSION, "C-c")
+        await self._tmux("send-keys", "-t", target, "C-c")
         for _ in range(20):
             await asyncio.sleep(0.25)
-            rc, out = await self._tmux("display", "-p", "-t", SESSION, "#{pane_dead}")
-            if rc != 0 or out.strip() == "1":
+            rc, out = await self._tmux("display", "-p", "-t", target, "#{pane_dead}")
+            if rc != 0 or out.strip() != "0":
                 break
-        await self._tmux("kill-session", "-t", SESSION)
+        await self._tmux("kill-session", "-t", target)
         return {"ok": True, "message": "Stopped"}
 
     # ------------------------------------------------------------- lid closed
@@ -512,9 +577,9 @@ class Plugin:
         """End the plugin's session and every other Claude session of this user."""
         claude = self._find_claude(self._load_config())
         # The plugin's own first: its restart loop must not bring Claude back.
-        had_own = await self._session_exists()
-        if had_own:
-            await self._tmux("kill-session", "-t", SESSION)
+        own = await self._slots()
+        for slot in own:
+            await self._tmux("kill-session", "-t", self._target(slot))
         pids = self._session_pids(claude) if claude else []
         self._signal(pids, signal.SIGTERM)
         for _ in range(30):
@@ -524,7 +589,7 @@ class Plugin:
             left = set(self._session_pids(claude))
             pids = [p for p in pids if p in left]
         self._signal(pids, signal.SIGKILL)
-        decky.logger.info(f"closed all Claude sessions (own: {had_own}, had to force: {len(pids)})")
+        decky.logger.info(f"closed all Claude sessions (own: {len(own)}, had to force: {len(pids)})")
         return {"ok": True, "message": "Closed all Claude sessions"}
 
     @staticmethod
@@ -535,19 +600,22 @@ class Plugin:
             except ProcessLookupError:
                 pass
 
-    async def restart(self):
-        launch = self._read_json(self._launch_path()) or {}
-        await self.stop()
-        if launch.get("resume_id"):
-            # Resuming again would fork/duplicate; pick up the same conversation.
-            return await self.resume_chat(launch["resume_id"])
-        return await self.start()
-
     async def resume_chat(self, session_id, fork=False):
         chat = self._chat_info_by_id(session_id)
         if not chat:
             return {"ok": False, "message": "Couldn't find that conversation."}
-        return await self.start(resume_id=session_id, fork=bool(fork), cwd_override=chat.get("cwd") or None)
+        if not fork and session_id in await self._busy_chats():
+            return {"ok": False, "message": "That chat is already running."}
+        return await self.start(resume_id=session_id, fork=bool(fork), cwd_override=chat.get("cwd") or None,
+                                title=chat["title"])
+
+    async def _busy_chats(self):
+        """Ids of the chats that are open now. Opening one twice would mix two conversations in one file."""
+        ids = {a["sessionId"] for a in await self.active_sessions() if a.get("sessionId")}
+        for st in await self._statuses(0):
+            if st["running"] and st["resume_id"] and not self._launch(st["slot"]).get("fork"):
+                ids.add(st["resume_id"])
+        return ids
 
     # ----------------------------------------------------------------- status
 
@@ -596,23 +664,27 @@ class Plugin:
         # a single session doesn't always show its link
         return "slow" if mode == "server" else "ready"
 
-    async def get_status(self, screen_lines=40):
-        launch = self._read_json(self._launch_path()) or {}
-        base = {
+    def _stopped(self, slot):
+        launch = self._launch(slot)
+        return {
+            "slot": slot, "title": launch.get("title") or launch.get("new_name") or self._load_config()["name"] or "Claude",
             "running": False, "exists": False, "dead": False, "exit_status": None,
             "mode": launch.get("mode"), "cwd": launch.get("cwd"), "resume_id": launch.get("resume_id"),
-            "uptime": 0, "url": "", "screen": [], "waiting": False,
+            "started_at": launch.get("started_at") or 0, "uptime": 0, "url": "", "screen": [], "waiting": False,
             "error_kind": None, "error": None, "phase": "stopped",
         }
+
+    async def get_status(self, screen_lines=40, slot=SESSION):
+        base, target = self._stopped(slot), self._target(slot)
         rc, out = await self._tmux(
-            "display", "-p", "-t", SESSION,
+            "display", "-p", "-t", target,
             "#{pane_dead}\t#{pane_dead_status}\t#{session_created}\t#{pane_current_command}",
         )
-        if rc != 0:
-            return base
         parts = (out.split("\t") + ["", "", "", ""])[:4]
+        if rc != 0 or not parts[0]:  # tmux also succeeds, with empty values, when only this session is missing
+            return base
         dead = parts[0] == "1"
-        rc2, screen = await self._tmux("capture-pane", "-p", "-J", "-t", SESSION, "-S", f"-{int(screen_lines)}")
+        rc2, screen = await self._tmux("capture-pane", "-p", "-J", "-t", target, "-S", f"-{max(1, int(screen_lines))}")
         lines = [ANSI_RE.sub("", l).rstrip() for l in screen.split("\n")] if rc2 == 0 else []
         while lines and not lines[-1].strip():
             lines.pop()
@@ -630,7 +702,7 @@ class Plugin:
             "exit_status": parts[1] if dead else None,
             "uptime": max(0, int(time.time()) - created) if created and not dead else 0,
             "url": urls[-1] if urls else "",
-            "screen": lines[-int(screen_lines):],
+            "screen": lines[-int(screen_lines):] if screen_lines else [],
             "waiting": bool(not dead and WAITING_RE.search("\n".join(lines[-15:]))),
             "error_kind": kind,
             "error": msg,
@@ -650,9 +722,9 @@ class Plugin:
 
     async def _pane(self, name, lines=40):
         rc, out = await self._tmux("display", "-p", "-t", name, "#{pane_dead}\t#{pane_dead_status}")
-        if rc != 0:
-            return None
         dead, status = (out.split("\t") + [""])[:2]
+        if rc != 0 or not dead:
+            return None
         rc2, screen = await self._tmux("capture-pane", "-p", "-J", "-t", name, "-S", f"-{lines}")
         text = ANSI_RE.sub("", screen) if rc2 == 0 else ""
         return {"dead": dead == "1", "status": status, "text": text,
@@ -901,8 +973,8 @@ background:#2a2a2a;color:#fff;border:1px solid #444}}</style></head><body>
         claude = self._find_claude(self._load_config())
         if not claude:
             return {"ok": False}
-        if await self._session_exists():
-            await self.stop()
+        for slot in await self._slots():
+            await self.stop(slot)
         rc, out = await self._run(claude, "auth", "logout", timeout=30)
         await self.set_config({"setup_done": False})
         return {"ok": rc == 0, "message": out[-200:]}
@@ -966,7 +1038,9 @@ background:#2a2a2a;color:#fff;border:1px solid #444}}</style></head><body>
         if claude and not delete_data:
             await self._run(claude, "auth", "logout", timeout=30)
         removed = []
-        for f in (self._config_path(), self._awake_path(), self._launch_path(),
+        runtime = self._dirs()[1]
+        launches = [os.path.join(runtime, f) for f in os.listdir(runtime) if re.fullmatch(r"launch(-claude-\d+)?\.json", f)]
+        for f in (self._config_path(), self._awake_path(), *launches,
                   os.path.join(self._dirs()[1], "login_url.txt"), os.path.join(self._dirs()[1], "capture-url.sh")):
             if self._rm(f):
                 removed.append(f)
@@ -1005,40 +1079,40 @@ background:#2a2a2a;color:#fff;border:1px solid #444}}</style></head><body>
         await self.set_config({"cwd": "~/Projects/" + name})
         return {"ok": True, "path": p}
 
-    async def answer_trust(self, yes):
+    async def answer_trust(self, yes, slot=SESSION):
         """Answer Claude's 'do you trust this folder?' question for the user."""
-        st = await self.get_status()
+        st = await self.get_status(slot=slot)
         if st["error_kind"] != "trust_prompt":
             return {"ok": False, "message": "Claude isn't asking about trust right now."}
         tail = "\n".join(st["screen"][-15:])
         if TRUST_YN_RE.search(tail):            # remote-control server: [y/N]
-            await self._tmux("send-keys", "-t", SESSION, "y" if yes else "n")
+            await self._tmux("send-keys", "-t", self._target(slot), "y" if yes else "n")
             await asyncio.sleep(0.1)
-            await self._tmux("send-keys", "-t", SESSION, "Enter")
+            await self._tmux("send-keys", "-t", self._target(slot), "Enter")
         else:                                    # interactive: "❯ No, exit / Yes, I trust"
             if yes:
-                await self._tmux("send-keys", "-t", SESSION, "Down")
+                await self._tmux("send-keys", "-t", self._target(slot), "Down")
                 await asyncio.sleep(0.1)
-            await self._tmux("send-keys", "-t", SESSION, "Enter")
+            await self._tmux("send-keys", "-t", self._target(slot), "Enter")
         return {"ok": True}
 
     # ------------------------------------------------------------------ input
 
-    async def send_text(self, text, submit=True):
-        if not await self._session_exists():
+    async def send_text(self, text, submit=True, slot=SESSION):
+        if not await self._session_exists(slot):
             return {"ok": False, "message": "No session running"}
         text = (text or "").replace("\r", " ").replace("\n", " ")
         if text:
-            await self._tmux("send-keys", "-t", SESSION, "-l", "--", text)
+            await self._tmux("send-keys", "-t", self._target(slot), "-l", "--", text)
         if submit:
             await asyncio.sleep(0.15)
-            await self._tmux("send-keys", "-t", SESSION, "Enter")
+            await self._tmux("send-keys", "-t", self._target(slot), "Enter")
         return {"ok": True}
 
-    async def send_key(self, key):
+    async def send_key(self, key, slot=SESSION):
         if key not in SEND_KEYS:
             return {"ok": False, "message": f"Key not allowed: {key}"}
-        rc, out = await self._tmux("send-keys", "-t", SESSION, key)
+        rc, out = await self._tmux("send-keys", "-t", self._target(slot), key)
         return {"ok": rc == 0, "message": out}
 
     # ------------------------------------------------------------- past chats
@@ -1154,13 +1228,13 @@ background:#2a2a2a;color:#fff;border:1px solid #444}}</style></head><body>
     def _all_titles(self):
         return {(self._scan_chat(f) or {}).get("title", "") for f in self._all_chat_files()}
 
-    def _fresh_name(self):
+    async def _fresh_name(self):
         """A different name for every new chat, e.g. 'Steam Deck · Nov 23, 3:12 PM'."""
         base = self._load_config()["name"].strip() or "Steam Deck"
         t = time.localtime()
         stamp = time.strftime("%b %-d, %-I:%M %p", t)
         name = f"{base} · {stamp}"
-        taken = self._all_titles()
+        taken = self._all_titles() | {self._launch(n).get("title") for n in await self._slots()}
         n = 2
         while name in taken:
             name = f"{base} · {stamp} ({n})"
@@ -1168,11 +1242,12 @@ background:#2a2a2a;color:#fff;border:1px solid #444}}</style></head><body>
         return name
 
     async def new_chat(self):
-        """Stop whatever runs now and start a brand-new chat with its own name."""
-        if await self._session_exists():
-            await self.stop()
-        name = self._fresh_name()
-        res = await self.start(new_name=name)
+        """Start a brand-new chat with its own name, next to whatever runs now."""
+        if self._name_lock is None:
+            self._name_lock = asyncio.Lock()
+        async with self._name_lock:  # two new chats at once must not get the same name
+            name = await self._fresh_name()
+            res = await self.start(new_name=name)
         if res.get("ok"):
             res["message"] = f"Started “{name}”"
             res["name"] = name
@@ -1187,12 +1262,8 @@ background:#2a2a2a;color:#fff;border:1px solid #444}}</style></head><body>
         chat = self._chat_info_by_id(session_id)
         if not chat:
             return {"ok": False, "message": "Couldn't find that chat."}
-        launch = self._read_json(self._launch_path()) or {}
-        st = await self.get_status()
-        active = await self.active_sessions()
-        if (st["running"] and launch.get("resume_id") == session_id) or \
-                any(a.get("sessionId") == session_id for a in active):
-            return {"ok": False, "message": "That chat is running right now. Rename it with /rename inside the chat, or stop Claude first."}
+        if session_id in await self._busy_chats():
+            return {"ok": False, "message": "That chat is running right now. Rename it with /rename inside the chat, or stop it first."}
         lines = [{"type": "custom-title", "customTitle": title, "sessionId": session_id},
                  {"type": "agent-name", "agentName": title, "sessionId": session_id}]
         with open(chat["path"], "a") as f:
@@ -1206,12 +1277,8 @@ background:#2a2a2a;color:#fff;border:1px solid #444}}</style></head><body>
         chat = self._chat_info_by_id(session_id)
         if not chat:
             return {"ok": False, "message": "Couldn't find that chat."}
-        st = await self.get_status()
-        if st["running"] and st.get("resume_id") == session_id:
-            return {"ok": False, "message": "That chat is running right now. Stop Claude first."}
-        active = await self.active_sessions()
-        if any(a.get("sessionId") == session_id for a in active):
-            return {"ok": False, "message": "That chat is open in another Claude session."}
+        if session_id in await self._busy_chats():
+            return {"ok": False, "message": "That chat is running right now. Stop it first."}
         path = chat["path"]
         base = path[:-6]  # sibling folder with the chat's subagent/tool files
         removed = [p for p in (path, base) if self._rm(p)]
@@ -1243,10 +1310,7 @@ background:#2a2a2a;color:#fff;border:1px solid #444}}</style></head><body>
             out.append({k: info[k] for k in ("id", "cwd", "title", "first", "updated", "size")})
             if len(out) >= int(limit):
                 break
-        launch = self._read_json(self._launch_path()) or {}
-        active_ids = [a.get("sessionId") for a in await self.active_sessions() if a.get("sessionId")]
-        return {"chats": out, "folder": folder, "active_id": launch.get("resume_id"),
-                "active_ids": active_ids, "has_more": len(out) >= int(limit)}
+        return {"chats": out, "folder": folder, "active_ids": sorted(await self._busy_chats()), "has_more": len(out) >= int(limit)}
 
     # ---------------------------------------------------- claude info / admin
 

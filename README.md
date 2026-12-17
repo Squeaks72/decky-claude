@@ -17,6 +17,10 @@ claude.ai/code with Remote Control, or use it on the Deck itself.
   - **Single session** runs `claude --remote-control <name>`. That one session is
     reachable remotely and also usable on the Deck.
   - **Off** runs a plain on-screen Claude Code session.
+- **Several sessions at once**: "New chat" and "Continue this chat" open next to what
+  already runs. With more than one, the panel lists them all; pick one to see, answer or
+  stop it. There is no fixed limit, but each session takes a few hundred MB of memory, and
+  the plugin warns you before you open another one when little is left.
 - **Clear status**: the button shows Starting…, then turns into Stop Claude. The card
   above it says when Claude is really connected, still connecting or retrying, and why
   a start failed. You also get a notification when Claude is connected or has stopped,
@@ -25,7 +29,7 @@ claude.ai/code with Remote Control, or use it on the Deck itself.
   (Enter, Esc, ↑/↓, Tab, Shift-Tab, y/n, 1–3, Ctrl-C), and send messages with the
   on-screen keyboard.
 - **Full-screen terminal**: "Open full-screen terminal" adds a *Claude Terminal*
-  shortcut to your Library. It attaches to the same session in Konsole.
+  shortcut to your Library. It attaches to the session picked in the panel, in Konsole.
   Ctrl-b d leaves without stopping Claude.
 - **Past chats**: lists your conversations (this folder or all folders). You can
   resume one, or resume a copy (`--fork-session`). A resumed chat opens as a
